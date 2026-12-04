@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-12-04 — 0.9.4
+
+- Update `cross-spawn` to fix two Windows security advisories for local Node.js installs. The hosted Cloudflare Worker is not affected.
+
 ## 2026-11-07 — 0.9.3
 
 - Waiting for a Spotify token now honors the same cancellation and 15 second deadline as Spotify requests, on the Worker and local stdio alike. Before, a stalled token fetch or refresh kept a cancelled call pending. Only the wait ends: a local refresh that answers after the caller gave up still saves its rotated refresh token.
