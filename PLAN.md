@@ -27,6 +27,12 @@ share one person's tokens with other users.
 
 ## Completed API corrections
 
+- Playlist covers accept base64 JPEG/PNG or image data URLs as well as HTTPS
+  JPEG URLs. PNG conversion runs in the shared core for Worker and local stdio;
+  the final JPEG remains subject to Spotify's 256 KB base64 upload cap.
+  Native ChatGPT attachments use `image_file` and `openai/fileParams` metadata;
+  attachment handoff still needs live verification after deployment/tool rescan.
+  The `ugc-image-upload` scope is requested; grants lacking it need fresh consent.
 - `QUOTA_EXCEEDED` is surfaced without retry. Development Mode quota is shared
   across the developer account. No universal reset time is promised.
 - Ordinary rate limits are retried only when the full `Retry-After` fits the
@@ -77,6 +83,9 @@ Playback and queue writes remain intentionally untested without explicit permiss
 
 ## Remaining decisions
 
+- The native file handoff's proposed DNS pinning and redirect destination
+  validation are not implemented. Downloads use the existing fetch transport;
+  file inputs enforce HTTPS without credentials, byte/decode limits and timeouts.
 - Before deploying SDK v2, count live grant resources (command in the
   `workers-oauth-provider` migration guide). Grants bound to `/sse` or the bare
   origin sign in once; `/mcp` grants keep working. Then run `pnpm e2e` and check

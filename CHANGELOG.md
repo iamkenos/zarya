@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `set_playlist_cover` advertises native ChatGPT attachments through `_meta["openai/fileParams"]` and an optional `image_file` object. JPEG/PNG files are downloaded with the existing timeout and streaming size bounds, validated from their bytes, and uploaded as JPEG. Signed download URLs are omitted from download errors; URL and base64 callers remain supported. Restore the required `ugc-image-upload` scope; existing grants lacking it must reconnect for fresh consent.
+- `set_playlist_cover` accepts `image_base64` containing JPEG or PNG data, either raw base64 or a data URL, as an alternative to `image_url`. PNGs are converted to JPEG with transparency flattened onto white. Invalid, ambiguous and oversized inputs are rejected before upload; the existing HTTPS JPEG URL path is preserved.
+
 ## 2026-12-04 — 0.9.4
 
 - Update `cross-spawn` to fix two Windows security advisories for local Node.js installs. The hosted Cloudflare Worker is not affected.

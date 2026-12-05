@@ -34,7 +34,9 @@
 		"@cloudflare/workers-oauth-provider": "^1.4.0",
 		"@modelcontextprotocol/server": "2.4.0",
 		"agents": "^0.34.1",
+		"fast-png": "^8.0.0",
 		"hono": "^4.13.23",
+		"jpeg-js": "^0.4.4",
 		"tsx": "4.23.15",
 		"zod": "^4.6.7"
 	},

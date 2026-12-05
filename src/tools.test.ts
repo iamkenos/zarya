@@ -7,6 +7,7 @@
 // - legacy-http: a 2025-era client on that same handler, which answers each
 //   POST with a fresh server and has no way to ask the client anything.
 // - legacy-session: a 2025-era connection that keeps its session, as stdio does.
+import { Buffer } from "node:buffer";
 import {
 	Client,
 	type ClientCapabilities,
@@ -16,6 +17,8 @@ import {
 	StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
 import { createMcpHandler } from "agents/mcp/server";
+import { encode as encodePng } from "fast-png";
+import { decode as decodeJpeg, encode as encodeJpeg } from "jpeg-js";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 import { fakeSpotify, type SeenRequest, staticTokens } from "./fake-spotify";
@@ -641,8 +644,252 @@ describe.each(LANES)("registerTools over %s", (lane) => {
 
 	describe("set_playlist_cover", () => {
 		const jpeg = { "Content-Type": "image/jpeg" };
+		const imageFile = {
+			download_url: "https://example.com/attachment?signature=synthetic-signed-value",
+			file_id: "file_synthetic",
+		};
 		const setCover = (call: (name: string, args: Record<string, unknown>) => unknown) =>
 			call("set_playlist_cover", { playlist_id: "p1", image_url: "https://example.com/c.jpg" });
+
+		it("advertises the native OpenAI file contract in tools/list", async () => {
+			const { client } = await connect({});
+			const { tools } = await client.listTools();
+			const tool = tools.find(({ name }) => name === "set_playlist_cover");
+			expect(tool?._meta).toMatchObject({ "openai/fileParams": ["image_file"] });
+			expect(tool?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
+			const schema = z
+				.object({
+					required: z.array(z.string()),
+					properties: z.object({
+						image_file: z.object({
+							type: z.literal("object"),
+							required: z.array(z.string()),
+							properties: z.record(z.string(), z.object({ type: z.literal("string") })),
+						}),
+						image_url: z.object({ type: z.literal("string") }),
+						image_base64: z.object({ type: z.literal("string") }),
+					}),
+				})
+				.parse(tool?.inputSchema);
+			expect(schema.required).toEqual(["playlist_id"]);
+			expect(schema.properties.image_file.required.sort()).toEqual(["download_url", "file_id"]);
+			expect(Object.keys(schema.properties.image_file.properties).sort()).toEqual([
+				"download_url",
+				"file_id",
+				"file_name",
+				"mime_type",
+			]);
+		});
+
+		it.each([false, true])(
+			"downloads a native JPEG file (optional metadata: %s)",
+			async (metadata) => {
+				const bytes = encodeJpeg({
+					width: 1,
+					height: 1,
+					data: new Uint8Array([255, 0, 0, 255]),
+				}).data;
+				const { call, seen } = await connect({
+					"GET /attachment": () =>
+						new Response(bytes, { headers: { "Content-Type": "application/octet-stream" } }),
+					"PUT /v1/playlists/p1/images": () => new Response(null, { status: 202 }),
+				});
+				const result = await call("set_playlist_cover", {
+					playlist_id: "p1",
+					image_file: {
+						...imageFile,
+						...(metadata ? { mime_type: "image/jpeg", file_name: "artwork.jpg" } : {}),
+					},
+				});
+				expect(result).not.toHaveProperty("isError", true);
+				expect(seen.map(({ method, path }) => `${method} ${path}`)).toEqual([
+					"GET /attachment",
+					"PUT /v1/playlists/p1/images",
+				]);
+				expect(seen[0]?.query.get("signature")).toBe("synthetic-signed-value");
+				expect(seen[0]?.token).toBeNull();
+				expect(seen[1]).toMatchObject({
+					body: bytes.toString("base64"),
+					contentType: "image/jpeg",
+					token: "tok",
+				});
+				expect(JSON.stringify(result)).not.toContain("signature");
+			},
+		);
+
+		it("converts a native PNG larger than the JPEG download limit, using actual bytes", async () => {
+			const png = encodePng(
+				{ width: 256, height: 256, data: new Uint8Array(256 * 256 * 4) },
+				{ zlib: { level: 0 } },
+			);
+			expect(png.length).toBeGreaterThan(192 * 1024);
+			const { call, seen } = await connect({
+				"GET /attachment": () => new Response(png, { headers: jpeg }),
+				"PUT /v1/playlists/p1/images": () => new Response(null, { status: 202 }),
+			});
+			expect(
+				await call("set_playlist_cover", {
+					playlist_id: "p1",
+					image_file: { ...imageFile, mime_type: "image/jpeg" },
+				}),
+			).not.toHaveProperty("isError", true);
+			const uploaded = Buffer.from(seen[1]?.body as string, "base64");
+			expect(uploaded.length).toBeLessThanOrEqual(192 * 1024);
+			const decoded = decodeJpeg(uploaded, { useTArray: true });
+			expect([decoded.width, decoded.height]).toEqual([256, 256]);
+			expect(decoded.data[0]).toBeGreaterThan(250); // Transparent PNG flattened onto white.
+		});
+
+		it.each([
+			{ image_file: imageFile, image_url: "https://example.com/c.jpg" },
+			{ image_file: imageFile, image_base64: "/9j/2Q==" },
+			{ image_file: imageFile, image_url: "https://example.com/c.jpg", image_base64: "/9j/2Q==" },
+			{ image_file: {} },
+			{ image_file: { file_id: "file_synthetic" } },
+			{ image_file: { download_url: imageFile.download_url } },
+			{ image_file: { ...imageFile, download_url: "" } },
+			{ image_file: { ...imageFile, file_id: "" } },
+			{ image_file: { ...imageFile, download_url: "http://example.com/attachment" } },
+			{
+				image_file: { ...imageFile, download_url: "https://user:password@example.com/attachment" },
+			},
+		])("rejects invalid native file arguments before requests: %j", async (args) => {
+			const { call, seen } = await connect({});
+			expect(await call("set_playlist_cover", { playlist_id: "p1", ...args })).toHaveProperty(
+				"isError",
+				true,
+			);
+			expect(seen).toHaveLength(0);
+		});
+
+		it.each([401, 403, 404, 500])(
+			"handles failed file downloads without leaking the URL (HTTP %s)",
+			async (status) => {
+				const { call, seen } = await connect({
+					"GET /attachment": () => new Response(null, { status }),
+				});
+				const result = await call("set_playlist_cover", {
+					playlist_id: "p1",
+					image_file: imageFile,
+				});
+				expect(result).toMatchObject({
+					isError: true,
+					content: [{ text: expect.stringContaining("Attach or select the image again") }],
+				});
+				expect(JSON.stringify(result)).not.toContain("synthetic-signed-value");
+				expect(seen).toHaveLength(1);
+			},
+		);
+
+		it.each([false, true])(
+			"redacts native download failures (body failure: %s)",
+			async (bodyFailure) => {
+				const { call, seen } = await connect({
+					"GET /attachment": () => {
+						const error = new Error(`Download failed: ${imageFile.download_url}`);
+						if (!bodyFailure) throw error;
+						return new Response(
+							new ReadableStream({
+								start(controller) {
+									controller.error(error);
+								},
+							}),
+						);
+					},
+				});
+				const result = await call("set_playlist_cover", {
+					playlist_id: "p1",
+					image_file: imageFile,
+				});
+				expect(result).toHaveProperty("isError", true);
+				expect(JSON.stringify(result)).not.toContain("synthetic-signed-value");
+				expect(seen).toHaveLength(1);
+			},
+		);
+
+		it.each(["abort", "cancel-body"])("redacts file URL in %s errors", async (failure) => {
+			const { call, seen } = await connect({
+				"GET /attachment": () => {
+					const error = new DOMException(imageFile.download_url, "AbortError");
+					if (failure === "abort") throw error;
+					return new Response(
+						new ReadableStream({
+							start(controller) {
+								controller.error(error);
+							},
+						}),
+						{ status: 403 },
+					);
+				},
+			});
+			const result = await call("set_playlist_cover", { playlist_id: "p1", image_file: imageFile });
+			expect(result).toHaveProperty("isError", true);
+			expect(JSON.stringify(result)).not.toContain("synthetic-signed-value");
+			expect(seen).toHaveLength(1);
+		});
+
+		it.each([new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), new TextEncoder().encode("not an image")])(
+			"rejects corrupt or unsupported native files before upload: %j",
+			async (bytes) => {
+				const { call, seen } = await connect({
+					"GET /attachment": () => new Response(bytes, { headers: jpeg }),
+				});
+				expect(
+					await call("set_playlist_cover", { playlist_id: "p1", image_file: imageFile }),
+				).toHaveProperty("isError", true);
+				expect(seen).toHaveLength(1);
+			},
+		);
+
+		it("bounds native file streams despite misleading Content-Length", async () => {
+			let pulls = 0;
+			let cancelled = false;
+			const { call, seen } = await connect({
+				"GET /attachment": () =>
+					new Response(
+						new ReadableStream<Uint8Array>({
+							pull(controller) {
+								pulls++;
+								controller.enqueue(new Uint8Array(1024 * 1024));
+							},
+							cancel() {
+								cancelled = true;
+							},
+						}),
+						{ headers: { "Content-Length": "1" } },
+					),
+			});
+			expect(
+				await call("set_playlist_cover", { playlist_id: "p1", image_file: imageFile }),
+			).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("4 MB") }] });
+			expect(pulls).toBeLessThan(8);
+			expect(cancelled).toBe(true);
+			expect(seen).toHaveLength(1);
+		});
+
+		it("refuses declared oversized native files without reading", async () => {
+			const { call, seen } = await connect({
+				"GET /attachment": () =>
+					new Response(new ReadableStream(), {
+						headers: { "Content-Length": String(5 * 1024 * 1024) },
+					}),
+			});
+			expect(
+				await call("set_playlist_cover", { playlist_id: "p1", image_file: imageFile }),
+			).toHaveProperty("isError", true);
+			expect(seen).toHaveLength(1);
+		});
+
+		it("times out a stalled native file download", async () => {
+			const { call, seen } = await connect(
+				{ "GET /attachment": () => new Response(new ReadableStream()) },
+				{ timeoutMs: 50 },
+			);
+			expect(
+				await call("set_playlist_cover", { playlist_id: "p1", image_file: imageFile }),
+			).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("timed out") }] });
+			expect(seen).toHaveLength(1);
+		});
 
 		it("uploads a small JPEG as base64", async () => {
 			const { call, seen } = await connect({
@@ -652,6 +899,62 @@ describe.each(LANES)("registerTools over %s", (lane) => {
 			});
 			expect(await setCover(call)).not.toHaveProperty("isError", true);
 			expect(seen.at(-1)).toMatchObject({ contentType: "image/jpeg", body: "/9j/2Q==" });
+		});
+
+		it.each(["/9j/2Q==", "data:image/jpeg;base64,/9j/2Q=="])(
+			"uploads supplied JPEG data without fetching a URL: %s",
+			async (image_base64) => {
+				const { call, seen } = await connect({
+					"PUT /v1/playlists/p1/images": () => new Response(null, { status: 202 }),
+				});
+				expect(
+					await call("set_playlist_cover", { playlist_id: "p1", image_base64 }),
+				).not.toHaveProperty("isError", true);
+				expect(seen).toHaveLength(1);
+				expect(seen[0]).toMatchObject({
+					method: "PUT",
+					contentType: "image/jpeg",
+					body: "/9j/2Q==",
+				});
+			},
+		);
+
+		it.each([false, true])("converts supplied PNG data to JPEG (data URL: %s)", async (dataUrl) => {
+			const png = encodePng({ width: 1, height: 1, data: new Uint8Array([255, 0, 0, 255]) });
+			const { call, seen } = await connect({
+				"PUT /v1/playlists/p1/images": () => new Response(null, { status: 202 }),
+			});
+			expect(
+				await call("set_playlist_cover", {
+					playlist_id: "p1",
+					image_base64: `${dataUrl ? "data:image/png;base64," : ""}${Buffer.from(png).toString("base64")}`,
+				}),
+			).not.toHaveProperty("isError", true);
+			expect(seen).toHaveLength(1);
+			expect(seen[0]).toMatchObject({ method: "PUT", contentType: "image/jpeg" });
+			const binary = atob(seen[0]?.body as string);
+			const jpeg = decodeJpeg(
+				Uint8Array.from(binary, (char) => char.charCodeAt(0)),
+				{ useTArray: true },
+			);
+			expect([jpeg.width, jpeg.height]).toEqual([1, 1]);
+			expect(jpeg.data[0]).toBeGreaterThan(250);
+		});
+
+		it.each([
+			{},
+			{ image_url: "https://example.com/c.jpg", image_base64: "/9j/2Q==" },
+			{ image_base64: "" },
+			{ image_base64: "%%%" },
+			{ image_base64: "R0lGODlh" },
+			{ image_url: "http://example.com/c.jpg" },
+		])("rejects invalid image arguments before any requests: %j", async (args) => {
+			const { call, seen } = await connect({});
+			expect(await call("set_playlist_cover", { playlist_id: "p1", ...args })).toHaveProperty(
+				"isError",
+				true,
+			);
+			expect(seen).toHaveLength(0);
 		});
 
 		it("stops reading an oversized body that declares no length", async () => {

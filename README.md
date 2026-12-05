@@ -179,8 +179,21 @@ or grant permission to send Spotify content to a model:
   idle, so check `get_playback_state` afterwards.
 - `get_show_episodes` includes each episode's resume point. That needs the
   `user-read-playback-position` permission, so reconnect once after upgrading.
-- `set_playlist_cover` accepts an HTTPS JPEG URL and enforces Spotify's 256 KB
-  encoded-payload cap, about 192 KB of JPEG.
+- `set_playlist_cover` accepts exactly one of `image_file` (a native ChatGPT
+  JPEG/PNG attachment), `image_url` (an HTTPS JPEG URL), or `image_base64`
+  (raw base64 JPEG/PNG or a `data:image/jpeg;base64,...` /
+  `data:image/png;base64,...` URL). PNGs are converted to JPEG at quality 85,
+  with transparency flattened onto white. PNG input is limited to 4 MB and
+  4 megapixels; the resulting JPEG must fit Spotify's 256 KB encoded-payload
+  cap (192 KB of JPEG). Oversized images are rejected before upload.
+  Native attachments use `_meta["openai/fileParams"]: ["image_file"]` and
+  receive `{ download_url, file_id, mime_type?, file_name? }`. The host supplies
+  the temporary HTTPS download URL; no separate public hosting is needed.
+  Native files are capped at 4 MB and 4 megapixels and validated from their
+  bytes. If a download expires, attach or select the image again.
+  Cover uploads require `ugc-image-upload`; reconnect if an existing grant
+  lacks it. After deployment, refresh/rescan plugin tools before testing a
+  fresh attachment. Native handoff has not yet been verified in live ChatGPT.
 - Tool annotations are client hints, not authorization or human approval.
   Playlist removal asks for confirmation when the client supports form
   elicitation; decline, cancel or failure blocks removal. Older (2025-era)

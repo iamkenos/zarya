@@ -11,6 +11,7 @@ import {
 	type ServerContext,
 } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { COVER_INPUT_MAX_BYTES, COVER_MAX_BYTES, prepareBase64Cover, prepareCover } from "./cover";
 import {
 	addPlaylistTracks,
 	addToQueue,
@@ -80,7 +81,7 @@ The library splits by kind. Tracks: get_saved_tracks, save_tracks, remove_saved_
 
 get_tracks, get_artist and get_album each take up to 50 IDs (20 for albums) in one call. check_library says whether items of any library kind are saved or artists followed, so use it before a bulk save or follow instead of paging the library.
 
-For an artist, get_artist is the profile and get_artist_albums is the discography. Artist top tracks are not exposed here; search_music with an artist: filter returns matches, not an official top-track ranking. set_playlist_cover replaces a playlist's artwork from a URL, which must serve a JPEG of at most 192 KB.
+For an artist, get_artist is the profile and get_artist_albums is the discography. Artist top tracks are not exposed here; search_music with an artist: filter returns matches, not an official top-track ranking. set_playlist_cover accepts image_file for ChatGPT attachments (JPEG/PNG), an HTTPS JPEG image_url, or JPEG/PNG image_base64. Prefer image_file for attachments; use the host-provided file object. PNG is converted to JPEG; the uploaded JPEG must be at most 192 KB (256 KB base64).
 
 Spotify endpoint and field availability varies by app creation date, quota mode, scopes and account access. This server does not expose recommendations, audio features, audio analysis or related artists. Do not assume they were withdrawn for every app or that an AI recommendation workflow is permitted by Spotify's terms. Listening-history tools return observations, not a recommendation engine.
 
@@ -160,35 +161,65 @@ function mapError(e: unknown): ToolResult {
 	return toolError(e instanceof Error ? e.message : String(e));
 }
 
-/** Spotify caps covers at 256 KB of base64, which is 192 KB of JPEG. */
-const COVER_MAX_BYTES = 192 * 1024;
-
 /**
- * Cover art goes up as base64, which no model can plausibly emit as a tool
- * argument, so the tool takes a URL and the Worker does the encoding. The
- * download stops as soon as it passes the cap or the deadline.
+ * Download cover art under a byte limit and deadline. Native file downloads
+ * identify JPEG/PNG from their bytes; the legacy URL path remains JPEG-only.
  */
-async function fetchCoverAsBase64(spotify: SpotifyClient, url: string): Promise<string> {
-	const { response, signal } = await spotify.fetchExternal(url);
+async function fetchCoverAsBase64(
+	spotify: SpotifyClient,
+	url: string,
+	nativeFile = false,
+): Promise<string> {
+	if (nativeFile) {
+		try {
+			const parsed = new URL(url);
+			if (parsed.protocol !== "https:" || parsed.username || parsed.password) throw new Error();
+		} catch {
+			throw new Error("image_file.download_url must be an HTTPS URL without credentials.");
+		}
+	}
+	let downloaded: Awaited<ReturnType<SpotifyClient["fetchExternal"]>>;
+	try {
+		downloaded = await spotify.fetchExternal(url);
+	} catch (error) {
+		if (!nativeFile || (error instanceof Error && error.name === "TimeoutError")) throw error;
+		if (error instanceof Error && error.name === "AbortError") {
+			throw new DOMException("The request was cancelled.", "AbortError");
+		}
+		throw new Error(
+			"Could not download the cover file. Attach or select the image again and retry.",
+		);
+	}
+	const { response, signal } = downloaded;
 	if (!response.ok) {
-		await response.body?.cancel();
+		await response.body?.cancel().catch(() => {});
+		if (nativeFile) {
+			throw new Error(
+				`Could not download the cover file (HTTP ${response.status}). Attach or select the image again and retry.`,
+			);
+		}
 		throw new Error(`Could not fetch that image (HTTP ${response.status}).`);
 	}
 	const contentType = response.headers.get("Content-Type") ?? "";
-	if (!contentType.startsWith("image/jpeg")) {
-		await response.body?.cancel();
+	if (!nativeFile && !contentType.startsWith("image/jpeg")) {
+		await response.body?.cancel().catch(() => {});
 		throw new Error(
 			`Spotify only accepts JPEG cover art, but that URL served "${contentType || "an unknown type"}".`,
 		);
 	}
+	const maxBytes = nativeFile ? COVER_INPUT_MAX_BYTES : COVER_MAX_BYTES;
+	const sizeError = nativeFile
+		? "Cover file is too big: the input limit is 4 MB."
+		: "That image is too big: Spotify caps covers at 192 KB.";
 	const declared = Number(response.headers.get("Content-Length"));
-	if (declared > COVER_MAX_BYTES) {
-		await response.body?.cancel();
+	if (declared > maxBytes) {
+		await response.body?.cancel().catch(() => {});
+		if (nativeFile) throw new Error(sizeError);
 		throw new Error(
 			`That image is too big: Spotify caps covers at 192 KB, this one is ${Math.round(declared / 1024)} KB.`,
 		);
 	}
-	const bytes = new Uint8Array(COVER_MAX_BYTES);
+	const bytes = new Uint8Array(maxBytes);
 	let length = 0;
 	if (response.body) {
 		const reader = response.body.getReader();
@@ -202,17 +233,27 @@ async function fetchCoverAsBase64(spotify: SpotifyClient, url: string): Promise<
 				const { done, value } = await reader.read();
 				signal.throwIfAborted();
 				if (done) break;
-				if (length + value.length > COVER_MAX_BYTES) {
-					await reader.cancel();
-					throw new Error("That image is too big: Spotify caps covers at 192 KB.");
+				if (length + value.length > maxBytes) {
+					await reader.cancel().catch(() => {});
+					throw new Error(sizeError);
 				}
 				bytes.set(value, length);
 				length += value.length;
 			}
+		} catch (error) {
+			if (!nativeFile || (error instanceof Error && error.message === sizeError)) throw error;
+			if (signal.aborted) {
+				if (signal.reason instanceof Error && signal.reason.name === "TimeoutError") {
+					throw new DOMException("The request timed out.", "TimeoutError");
+				}
+				throw new DOMException("The request was cancelled.", "AbortError");
+			}
+			throw new Error("Could not read the cover file. Attach or select the image again and retry.");
 		} finally {
 			signal.removeEventListener("abort", stop);
 		}
 	}
+	if (nativeFile) return prepareCover(bytes.subarray(0, length), true);
 	// Chunked: spreading 192 KB of bytes into String.fromCharCode blows the stack.
 	let binary = "";
 	for (let i = 0; i < length; i += 0x8000) {
@@ -750,11 +791,27 @@ export function registerTools(server: McpServer, sp: () => SpotifyClient) {
 		{
 			title: "Set playlist cover art",
 			description:
-				"Replace a playlist's cover image. Takes an https URL serving a JPEG of at most 192 KB (256 KB once base64-encoded); PNGs and oversized images are rejected before upload.",
+				"Replace a playlist's cover. Use exactly one: image_file (ChatGPT attachment, JPEG/PNG), image_url (HTTPS JPEG), or image_base64 (JPEG/PNG, raw or data URL). PNG converts to JPEG. Upload: 192 KB JPEG/256 KB base64; file/PNG input: 4 MB, 4 megapixels.",
 			inputSchema: z.object({
 				playlist_id: z.string().describe("Playlist ID or URI"),
-				image_url: z.string().describe("https URL of a JPEG image, 192 KB or smaller"),
+				image_file: z
+					.object({
+						download_url: z.string().min(1),
+						file_id: z.string().min(1),
+						mime_type: z.string().optional(),
+						file_name: z.string().optional(),
+					})
+					.optional()
+					.describe("ChatGPT attachment file object; preferred for attached artwork"),
+				image_url: z.string().optional().describe("HTTPS URL of a JPEG image, 192 KB or smaller"),
+				image_base64: z
+					.string()
+					.optional()
+					.describe(
+						"Base64 JPEG or PNG, optionally prefixed with data:image/jpeg;base64, or data:image/png;base64,",
+					),
 			}),
+			_meta: { "openai/fileParams": ["image_file"] },
 			annotations: {
 				readOnlyHint: false,
 				destructiveHint: true,
@@ -763,12 +820,25 @@ export function registerTools(server: McpServer, sp: () => SpotifyClient) {
 			},
 			outputSchema: outputSchemas.set_playlist_cover,
 		},
-		guard(async ({ playlist_id, image_url }, spotify) => {
-			if (!image_url.startsWith("https://")) {
+		guard(async ({ playlist_id, image_file, image_url, image_base64 }, spotify) => {
+			if (
+				[image_file, image_url, image_base64].filter((source) => source !== undefined).length !== 1
+			) {
+				return toolError("Provide exactly one of image_file, image_url or image_base64.");
+			}
+			if (image_url !== undefined && !image_url.startsWith("https://")) {
 				return toolError("image_url must be an https URL.");
 			}
-			await setPlaylistCover(spotify, playlist_id, await fetchCoverAsBase64(spotify, image_url));
-			return okText("Cover art updated. Spotify can take a minute to show it everywhere.");
+			const cover =
+				image_file !== undefined
+					? await fetchCoverAsBase64(spotify, image_file.download_url, true)
+					: image_url !== undefined
+						? await fetchCoverAsBase64(spotify, image_url)
+						: prepareBase64Cover(image_base64 ?? "");
+			await setPlaylistCover(spotify, playlist_id, cover);
+			return okText(
+				`Spotify accepted the cover art upload for playlist ${playlist_id}. It can take a minute to show everywhere.`,
+			);
 		}),
 	);
 

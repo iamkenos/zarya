@@ -11,20 +11,20 @@ export const SPOTIFY_SCOPES = [
 	"playlist-read-collaborative",
 	"playlist-modify-public",
 	"playlist-modify-private",
-	"user-library-read",
-	"user-library-modify",
-	"user-follow-read",
-	"user-follow-modify",
+	// "user-library-read",
+	// "user-library-modify",
+	// "user-follow-read",
+	// "user-follow-modify",
 	"ugc-image-upload",
-	"user-top-read",
-	"user-read-recently-played",
-	"user-read-playback-state",
-	"user-modify-playback-state",
-	"user-read-currently-playing",
-	// Episode resume points.
-	"user-read-playback-position",
-	"user-read-private",
-	"user-read-email",
+	// "user-top-read",
+	// "user-read-recently-played",
+	// "user-read-playback-state",
+	// "user-modify-playback-state",
+	// "user-read-currently-playing",
+	// // Episode resume points.
+	// "user-read-playback-position",
+	// "user-read-private",
+	// "user-read-email",
 ].join(" ");
 
 /**
